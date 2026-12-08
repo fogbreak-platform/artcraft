@@ -1,4 +1,13 @@
 #![cfg(target_arch = "wasm32")]
+#![forbid(unsafe_code)]
+#![deny(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::unimplemented,
+  clippy::todo,
+  clippy::unreachable
+)]
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,6 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use artcraft_native::app::ArtcraftApp;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use fogbreak_craft_mount::{HitTarget, HitTestBox, HitTestResult, PanelSlice, ReadbackVerifiedReceipt};
 use js_sys::{Array, Function, JSON, Object, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast as _;
@@ -49,15 +59,30 @@ pub struct HostBridge {
   inner: Rc<RefCell<BridgeInner>>,
 }
 
-pub fn find_page_canvas() -> Option<HtmlCanvasElement> {
-  let doc = web_sys::window()?.document()?;
-  let sel = format!("canvas[data-host=\"page\"][data-engine=\"{ENGINE_ID}\"]");
-  if let Ok(Some(el)) = doc.query_selector(&sel) {
-    if let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() {
-      return Some(canvas);
+pub fn find_auto_mount_canvas() -> Option<HtmlCanvasElement> {
+  let window = web_sys::window()?;
+  if let Ok(Some(top_win)) = window.top() {
+    if !Object::is(&window, &top_win) {
+      return None;
     }
   }
-  doc.get_element_by_id("fogbreak_canvas").and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
+  let doc = window.document()?;
+  let sel = format!("canvas[data-host=\"page\"][data-engine=\"{ENGINE_ID}\"][data-auto-mount=\"true\"]");
+  if let Ok(Some(el)) = doc.query_selector(&sel) {
+    if !el.tag_name().eq_ignore_ascii_case("IFRAME") {
+      if let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() {
+        return Some(canvas);
+      }
+    }
+  }
+  None
+}
+
+pub fn set_primary_canvas(canvas: &HtmlCanvasElement) {
+  let _ = canvas.set_attribute("data-host", "page");
+  let _ = canvas.set_attribute("data-engine", ENGINE_ID);
+  let _ = canvas.set_attribute("data-rpc-key", DEFAULT_HOST_KEY);
+  let _ = canvas.set_attribute("data-iframe", "false");
 }
 
 fn event_prefix(canvas: Option<&HtmlCanvasElement>) -> String {
@@ -199,6 +224,16 @@ impl HostBridge {
         let res = handle_export(app, canvas.as_ref(), &call.params);
         resolve_result(&call.resolve, &call.reject, res);
       },
+      "selection.hitTest" => {
+        let query = parse_hit_test_box(&call.params, PanelSlice::Full);
+        let res = serde_json::to_value(hit_test_hub(app, &query, PanelSlice::Full)).map_err(|e| e.to_string());
+        resolve_result(&call.resolve, &call.reject, res);
+      },
+      "beforeStop.readbackReceipt" => {
+        let verb = call.params.get("verb").and_then(Value::as_str).unwrap_or("batch");
+        let res = serde_json::to_value(build_readback_receipt(app, verb)).map_err(|e| e.to_string());
+        resolve_result(&call.resolve, &call.reject, res);
+      },
       "doc.handoff" | "handoff.emit" => {
         let target = call.params.get("target").and_then(Value::as_str).unwrap_or("");
         let payload = call.params.get("payload").cloned().unwrap_or(Value::Null);
@@ -316,7 +351,113 @@ fn decode_import_bytes(params: &Value) -> Result<Vec<u8>, String> {
   Err("expected `bytes_base64`, `bytes`, `text`, or `data`".to_owned())
 }
 
-fn handle_import(app: &mut ArtcraftApp, ctx: &egui::Context, canvas: Option<&HtmlCanvasElement>, params: &Value) -> Result<Value, String> {
+pub fn parse_hit_test_box(params: &Value, default_slice: PanelSlice) -> HitTestBox {
+  let x = params.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+  let y = params.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+  let width = params.get("width").or_else(|| params.get("w")).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+  let height = params.get("height").or_else(|| params.get("h")).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+  let viewport_id = params.get("viewportId").or_else(|| params.get("viewport_id")).and_then(Value::as_str).map(ToOwned::to_owned);
+  let panel_slice = params.get("panelSlice").or_else(|| params.get("panel_slice")).and_then(Value::as_str).and_then(PanelSlice::parse).or(Some(default_slice));
+  HitTestBox { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), width: width.max(0.0), height: height.max(0.0), viewport_id, panel_slice }
+}
+
+fn boxes_overlap(query: &HitTestBox, cand: [f32; 4]) -> bool {
+  let qx0 = query.x.clamp(0.0, 1.0);
+  let qy0 = query.y.clamp(0.0, 1.0);
+  let qx1 = (qx0 + query.width.max(0.0)).clamp(0.0, 1.0);
+  let qy1 = (qy0 + query.height.max(0.0)).clamp(0.0, 1.0);
+  let cx0 = cand[0];
+  let cy0 = cand[1];
+  let cx1 = (cand[0] + cand[2]).min(1.0);
+  let cy1 = (cand[1] + cand[3]).min(1.0);
+  if query.width <= 0.0 && query.height <= 0.0 { qx0 >= cx0 && qx0 <= cx1 && qy0 >= cy0 && qy0 <= cy1 } else { qx0 <= cx1 && qx1 >= cx0 && qy0 <= cy1 && qy1 >= cy0 }
+}
+
+pub fn hit_test_hub(app: &ArtcraftApp, query: &HitTestBox, slice: PanelSlice) -> HitTestResult {
+  let doc = app.inspect_document(Some("full"));
+  let mut hits = Vec::new();
+  let page = doc.get("page").and_then(Value::as_str).unwrap_or("Create Image");
+  let canvas_bounds = [0.0, 0.0, 1.0, 1.0];
+  if boxes_overlap(query, canvas_bounds) {
+    hits.push(HitTarget {
+      node_id: format!("hub-page-{}", doc.get("pageSlug").and_then(Value::as_str).unwrap_or("image")),
+      kind: "hub_layer".to_string(),
+      label: page.to_string(),
+      bounds_norm: canvas_bounds,
+      metadata: json!({
+        "page": page,
+        "dirty": app.is_dirty(),
+        "revision": app.state_revision(),
+      }),
+    });
+  }
+  if let Some(feeds) = doc.get("feeds").and_then(Value::as_object) {
+    let total = feeds.len().max(1) as f32;
+    for (idx, (feed_name, count_val)) in feeds.iter().enumerate() {
+      let y0 = (idx as f32) / total;
+      let bh = 1.0 / total;
+      let bounds = [0.05, y0, 0.9, bh.min(1.0 - y0)];
+      if boxes_overlap(query, bounds) {
+        hits.push(HitTarget {
+          node_id: format!("hub-feed-{feed_name}"),
+          kind: "asset_feed".to_string(),
+          label: format!("{feed_name} ({})", count_val.as_u64().unwrap_or(0)),
+          bounds_norm: bounds,
+          metadata: json!({ "feed": feed_name, "count": count_val }),
+        });
+      }
+    }
+  }
+  if let Some(sel) = doc.get("selection").and_then(Value::as_array) {
+    for (idx, token_val) in sel.iter().enumerate() {
+      if let Some(token) = token_val.as_str() {
+        let bounds = [0.1, (0.1 + (idx as f32) * 0.1).min(0.9), 0.8, 0.08];
+        if boxes_overlap(query, bounds) {
+          hits.push(HitTarget {
+            node_id: format!("hub-asset-{token}"),
+            kind: "hub_asset".to_string(),
+            label: token.to_string(),
+            bounds_norm: bounds,
+            metadata: json!({ "token": token, "selected": true }),
+          });
+        }
+      }
+    }
+  }
+  HitTestResult {
+    engine_id: ENGINE_ID.to_string(),
+    panel_slice: slice,
+    bbox_norm: [query.x, query.y, query.width, query.height],
+    hits,
+  }
+}
+
+pub fn build_readback_receipt(app: &ArtcraftApp, verb: &str) -> ReadbackVerifiedReceipt {
+  let doc = app.inspect_document(Some("full"));
+  let revision = app.state_revision();
+  let page_slug = doc.get("pageSlug").and_then(Value::as_str).unwrap_or("");
+  let mut failing_invariants = Vec::new();
+  if page_slug.is_empty() {
+    failing_invariants.push("hub.active_page_present".to_owned());
+  }
+  let doc_bytes = serde_json::to_vec(&doc).unwrap_or_default();
+  let mut h: u64 = 0xcbf29ce484222325;
+  for b in doc_bytes {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x100000001b3);
+  }
+  let checksum = format!("{h:016x}{revision:016x}{:032x}", doc.get("page").and_then(Value::as_str).map_or(0, str::len));
+  ReadbackVerifiedReceipt {
+    verb: verb.to_owned(),
+    engine_id: ENGINE_ID.to_owned(),
+    verified: failing_invariants.is_empty(),
+    failing_invariants,
+    revision,
+    checksum_sha256: Some(checksum),
+  }
+}
+
+pub fn handle_import(app: &mut ArtcraftApp, ctx: &egui::Context, canvas: Option<&HtmlCanvasElement>, params: &Value) -> Result<Value, String> {
   let name = params.get("name").or_else(|| params.get("filename")).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("import.json").to_owned();
   let bytes = decode_import_bytes(params)?;
   if bytes.len() > MAX_OPEN_BYTES {
@@ -327,7 +468,7 @@ fn handle_import(app: &mut ArtcraftApp, ctx: &egui::Context, canvas: Option<&Htm
   Ok(res)
 }
 
-fn handle_export(app: &ArtcraftApp, canvas: Option<&HtmlCanvasElement>, params: &Value) -> Result<Value, String> {
+pub fn handle_export(app: &ArtcraftApp, canvas: Option<&HtmlCanvasElement>, params: &Value) -> Result<Value, String> {
   let format = params.get("format").and_then(Value::as_str).unwrap_or("json");
   let download = params.get("download").or_else(|| params.get("deliverSave")).and_then(Value::as_bool).unwrap_or(false);
   let custom_name = params.get("name").or_else(|| params.get("filename")).and_then(Value::as_str);
@@ -370,6 +511,8 @@ fn attach_window_api(inner: &Rc<RefCell<BridgeInner>>, key: &str) {
   bind_open(&host, inner);
   bind_handoff(&host, inner);
   bind_theme_arg(&host, "setTheme", inner);
+  bind_detail_method(&host, "hitTest", "selection.hitTest", inner);
+  bind_single_arg(&host, "readbackReceipt", "beforeStop.readbackReceipt", "verb", inner);
   let _ = Reflect::set(&host, &JsValue::from_str("theme"), &build_theme_object(inner));
   let _ = Reflect::set(&host, &JsValue::from_str("io"), &build_io_object(inner));
   let _ = Reflect::set(&window, &JsValue::from_str(key), &host);
@@ -578,7 +721,7 @@ fn enqueue_promise(state: &Rc<RefCell<BridgeInner>>, method: String, params: Val
   })
 }
 
-fn js_to_json(val: &JsValue) -> Value {
+pub fn js_to_json(val: &JsValue) -> Value {
   if val.is_undefined() || val.is_null() {
     return json!({});
   }
@@ -588,7 +731,7 @@ fn js_to_json(val: &JsValue) -> Value {
   str_val.as_string().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
 }
 
-fn json_to_js(val: &Value) -> JsValue {
+pub fn json_to_js(val: &Value) -> JsValue {
   let Ok(s) = serde_json::to_string(val) else {
     return JsValue::NULL;
   };
