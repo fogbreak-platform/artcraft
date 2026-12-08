@@ -481,10 +481,12 @@ impl eframe::App for HubSliceShell {
     }
     let ctx = ui.ctx().clone();
     theme::apply_palette(&ctx, self.dark);
-    let Ok(st) = self.shared.try_borrow() else {
-      return;
-    };
-    let Some(app_rc) = st.app.as_ref() else {
+    let Some(app_rc) = ({
+      let Ok(st) = self.shared.try_borrow() else {
+        return;
+      };
+      st.app.clone()
+    }) else {
       return;
     };
     let Ok(mut app) = app_rc.try_borrow_mut() else {
